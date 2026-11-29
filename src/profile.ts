@@ -144,85 +144,54 @@ async function provisionShellBridge(home: string, sourceHome: string): Promise<v
 	}
 }
 
-export const T3_ACP_RULES = `# ACP & Multi-Agent Orchestration Rules
-
-These rules apply when running under an ACP (Agent Client Protocol) host (such as T3 Code, Zed, or other ACP editor clients):
-
-1. **Synchronous Execution & Command Handling (All ACP Clients):**
-   - ACP is turn-based. ACP client editors cannot track or display Antigravity's internal daemon tasks (\`manage_task\`), nor can background tasks unilaterally notify the client outside an active turn.
-   - **For commands expected to finish (builds, tests, linters, scripts):**
-     - Set \`WaitMsBeforeAsync: 10000\`. That is the **maximum** the runtime accepts and it only covers the first 10 seconds — it is not a completion guarantee. Assume any \`cargo xtask ci\`, full test suite, or clean build will outlive it and be backgrounded as a daemon task.
-     - Never finish a turn claiming a task was launched in the background if it was supposed to finish. Inspect the status or logs before concluding the turn.
-     - **A \`schedule\` call is a sleep, not a completion signal.** Setting \`DurationSeconds\` does not prove anything finished, and it does not survive the turn closing.
-     - **Never end a turn while a \`manage_task\` task is still running.** ACP cannot wake you after the turn closes, so the work is abandoned and the host marks the run complete with no result. Keep polling (\`manage_task\` with Action \`status\`, short \`schedule\` timers) until the task finishes, then continue the work. Only Action \`kill\` or a finished task releases the turn.
-     - Before your final message, call \`manage_task\` with Action \`list\` and confirm no task is still running. State the task id and log path if anything is left running.
-   - **For long-running background daemons (e.g., dev servers, watchers):**
-     - Explicitly state:
-       1. The running command, service name, and port.
-       2. The task ID (e.g., \`task-XX\`).
-       3. The full absolute log file path (\`file:///.../task-XX.log\`).
-       4. How to inspect or terminate it (\`manage_task\`).
-
-2. **Subagents & Multi-Agent Work (Agnostic vs T3 Code):**
-   - **Do not use internal \`invoke_subagent\` for user-facing tasks:** Antigravity's internal \`invoke_subagent\` runs exclusively inside the local daemon and is invisible to ACP client interfaces.
-   - **When running inside T3 Code (\`T3_ACP_MCP_NODE\` is present or host is T3 Code):**
-     - Delegate subagents using T3 Code's ACP MCP bridge:
-       \`\`\`bash
-       ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" "$T3_ACP_MCP_ENTRYPOINT" acp-mcp-call delegate_task '{"task":"<task description>","target":{"providerInstanceId":"antigravity-acp","model":"gemini-3.8-flash"},"mode":"async","clientRequestId":"<unique-id>"}'
-       \`\`\`
-       This spawns a first-class child thread and progress card directly in T3 Code.
-   - **When running in other ACP clients (e.g. Zed, Neovim, generic ACP):**
-     - Execute the task directly within the active thread rather than spawning hidden background subagents, unless the host provides a client-specific delegation tool.
-`;
-
-/** Bumped whenever `T3_ACP_RULES` changes so installed copies get replaced. */
-const T3_ACP_RULES_VERSION = "2";
 const T3_ACP_RULES_START = "<!-- agy-multi:acp-rules:start -->";
 const T3_ACP_RULES_END = "<!-- agy-multi:acp-rules:end -->";
 
-function managedRulesBlock(): string {
-	return `${T3_ACP_RULES_START}\n<!-- version: ${T3_ACP_RULES_VERSION} -->\n${T3_ACP_RULES.trim()}\n${T3_ACP_RULES_END}`;
-}
-
-// The pre-versioning rules always ended with this line, so text after it survives.
+// Pre-versioning installs appended unmarked rules ending with this line.
+const LEGACY_RULES_HEADER = "# ACP & Multi-Agent Orchestration Rules";
 const LEGACY_RULES_END = "unless the host provides a client-specific delegation tool.";
 
-/** Rewrites the managed block, leaving the user's own instructions untouched. */
-function withManagedRules(content: string): string {
-	const block = managedRulesBlock();
-	const start = content.indexOf(T3_ACP_RULES_START);
-	const end = content.indexOf(T3_ACP_RULES_END);
-	if (start !== -1 && end > start) {
-		return `${content.slice(0, start)}${block}${content.slice(end + T3_ACP_RULES_END.length)}`;
+/**
+ * Strips any previously managed or legacy unmarked `agy-multi` ACP rules block
+ * from `~/.gemini/GEMINI.md`, preserving all user-written instructions intact.
+ */
+export function removeManagedAcpRules(content: string): string {
+	let updated = content;
+
+	// Strip marked managed blocks (<!-- agy-multi:acp-rules:start --> ... <!-- agy-multi:acp-rules:end -->)
+	while (true) {
+		const start = updated.indexOf(T3_ACP_RULES_START);
+		const end = updated.indexOf(T3_ACP_RULES_END, start === -1 ? 0 : start);
+		if (start === -1 || end <= start) break;
+		const head = updated.slice(0, start).trimEnd();
+		const tail = updated.slice(end + T3_ACP_RULES_END.length).trimStart();
+		updated = head && tail ? `${head}\n\n${tail}` : head ? `${head}\n` : tail ? `${tail}` : "";
 	}
-	// Legacy installs appended the rules (unmarked) at the end of the file.
-	const legacyStart = content.indexOf("# ACP & Multi-Agent Orchestration Rules");
+
+	// Strip unmarked legacy installs appended before block markers existed.
+	const legacyStart = updated.indexOf(LEGACY_RULES_HEADER);
 	if (legacyStart !== -1) {
-		const legacyEnd = content.indexOf(LEGACY_RULES_END, legacyStart);
-		const tail = legacyEnd === -1 ? "" : content.slice(legacyEnd + LEGACY_RULES_END.length);
-		const head = content.slice(0, legacyStart).trimEnd();
-		return `${head ? `${head}\n\n` : ""}${block}${tail}`;
+		const legacyEnd = updated.indexOf(LEGACY_RULES_END, legacyStart);
+		const head = updated.slice(0, legacyStart).trimEnd();
+		const tail = legacyEnd === -1 ? "" : updated.slice(legacyEnd + LEGACY_RULES_END.length).trimStart();
+		updated = head && tail ? `${head}\n\n${tail}` : head ? `${head}\n` : tail ? `${tail}` : "";
 	}
-	return `${content.trimEnd()}\n\n${block}\n`;
+
+	return updated;
 }
 
 /**
- * Ensures primary user home has ~/.gemini/GEMINI.md with T3 Code and ACP rules.
- * This guarantees that when SHARED_ENTRIES links GEMINI.md, the file exists
- * and all profiles inherit proper turn and background task handling in ACP clients.
+ * Cleans any legacy global ACP/T3 rules block from `~/.gemini/GEMINI.md`.
+ * ACP runtime rules are now injected per-session by `agy-multi acp` via
+ * `_meta.antigravity.systemPrompt.append` so non-ACP sessions stay untouched.
  */
 export async function ensureGlobalGeminiRules(sourceHome: string): Promise<void> {
 	try {
-		const geminiDir = join(sourceHome, ".gemini");
-		const target = join(geminiDir, "GEMINI.md");
-		if (await exists(target)) {
-			const content = await Bun.file(target).text();
-			const current = content.includes(`<!-- version: ${T3_ACP_RULES_VERSION} -->`);
-			if (!current) await Bun.write(target, withManagedRules(content));
-		} else {
-			await ensureDir(geminiDir);
-			await Bun.write(target, `${managedRulesBlock()}\n`);
-		}
+		const target = join(sourceHome, ".gemini", "GEMINI.md");
+		if (!(await exists(target))) return;
+		const content = await Bun.file(target).text();
+		const cleaned = removeManagedAcpRules(content);
+		if (cleaned !== content) await Bun.write(target, cleaned);
 	} catch {
 		// Non-blocking if directory or file is unwritable
 	}

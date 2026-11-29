@@ -56,4 +56,26 @@ describe("parseAcpProxyOptions", () => {
 		expect(opts.skills).toEqual(["alpha", "beta", "gamma"]);
 		expect(opts.extraArgs).toEqual(["--include-default-customizations=false"]);
 	});
+
+	test("parses --host, --t3, and --no-acp-rules flags without leaking them to child args", () => {
+		expect(parseAcpProxyOptions([]).hostMode).toBeUndefined();
+
+		const t3Flag = parseAcpProxyOptions(["--t3", "--clean"]);
+		expect(t3Flag.hostMode).toBe("t3");
+		expect(t3Flag.extraArgs).toEqual(["--include-default-customizations=false"]);
+
+		const hostGeneric = parseAcpProxyOptions(["--host", "generic"]);
+		expect(hostGeneric.hostMode).toBe("generic");
+		expect(hostGeneric.extraArgs).toEqual([]);
+
+		const hostEq = parseAcpProxyOptions(["--host=t3"]);
+		expect(hostEq.hostMode).toBe("t3");
+		expect(hostEq.extraArgs).toEqual([]);
+
+		const disabled = parseAcpProxyOptions(["--no-acp-rules"]);
+		expect(disabled.hostMode).toBe("none");
+		expect(disabled.extraArgs).toEqual([]);
+
+		expect(() => parseAcpProxyOptions(["--host", "bogus"])).toThrow(/invalid --host value/i);
+	});
 });

@@ -2,7 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { addProfile, ensureGlobalGeminiRules, syncProfile, T3_ACP_RULES } from "../src/profile";
+import {
+	ACP_RULES_MARKER,
+	buildAcpRulesBlock,
+	isT3Host,
+	parseAcpHostMode,
+	resolveAcpHostMode,
+} from "../src/acp/rules";
+import { addProfile, ensureGlobalGeminiRules, removeManagedAcpRules, syncProfile } from "../src/profile";
 
 const LEGACY_USER_LINE = "# Custom Instructions\nAlways speak kindly.";
 const LEGACY_RULES = `# ACP & Multi-Agent Orchestration Rules
@@ -15,86 +22,26 @@ const LEGACY_RULES = `# ACP & Multi-Agent Orchestration Rules
    - Execute the task directly within the active thread rather than spawning hidden background subagents, unless the host provides a client-specific delegation tool.
 `;
 
-describe("ensureGlobalGeminiRules helper", () => {
-	it("creates ~/.gemini/GEMINI.md with rules when file and folder do not exist", async () => {
+const MANAGED_V2_BLOCK = `<!-- agy-multi:acp-rules:start -->
+<!-- version: 2 -->
+# ACP & Multi-Agent Orchestration Rules
+- Uses \`T3_ACP_MCP_NODE\`.
+<!-- agy-multi:acp-rules:end -->`;
+
+describe("ensureGlobalGeminiRules cleanup & per-session ACP rules", () => {
+	it("does not create ~/.gemini/GEMINI.md when the file does not exist", async () => {
 		const tempHome = join(tmpdir(), `test-gemini-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		try {
 			await ensureGlobalGeminiRules(tempHome);
 			const targetPath = join(tempHome, ".gemini", "GEMINI.md");
-			expect(existsSync(targetPath)).toBe(true);
-
-			const content = readFileSync(targetPath, "utf-8");
-			expect(content).toContain("# ACP & Multi-Agent Orchestration Rules");
-			expect(content).toContain("T3_ACP_MCP_NODE");
-			expect(content).toContain("WaitMsBeforeAsync: 10000");
-			expect(content).toContain("schedule` call is a sleep");
-			expect(content).toContain("Never end a turn while");
+			expect(existsSync(targetPath)).toBe(false);
 		} finally {
 			rmSync(tempHome, { recursive: true, force: true });
 		}
 	});
 
-	it("appends rules when GEMINI.md exists but lacks T3 orchestration rules", async () => {
+	it("leaves user-only GEMINI.md untouched without appending ACP or T3 rules", async () => {
 		const tempHome = join(tmpdir(), `test-gemini-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		const geminiDir = join(tempHome, ".gemini");
-		const targetPath = join(geminiDir, "GEMINI.md");
-		try {
-			mkdirSync(geminiDir, { recursive: true });
-			writeFileSync(targetPath, "# Custom Instructions\nAlways speak kindly.\n");
-
-			await ensureGlobalGeminiRules(tempHome);
-
-			const content = readFileSync(targetPath, "utf-8");
-			expect(content).toContain("# Custom Instructions");
-			expect(content).toContain("# ACP & Multi-Agent Orchestration Rules");
-			expect(content).toContain("T3_ACP_MCP_NODE");
-		} finally {
-			rmSync(tempHome, { recursive: true, force: true });
-		}
-	});
-
-	it("is idempotent and does not duplicate rules when already present", async () => {
-		const tempHome = join(tmpdir(), `test-gemini-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		try {
-			await ensureGlobalGeminiRules(tempHome);
-			await ensureGlobalGeminiRules(tempHome);
-
-			const targetPath = join(tempHome, ".gemini", "GEMINI.md");
-			const content = readFileSync(targetPath, "utf-8");
-			const titleMatches = content.match(/# ACP & Multi-Agent Orchestration Rules/g) || [];
-			expect(titleMatches.length).toBe(1);
-			const nodeMatches = content.match(/T3_ACP_MCP_NODE/g) || [];
-			expect(nodeMatches.length).toBe(2); // Occurs twice within the single template block
-		} finally {
-			rmSync(tempHome, { recursive: true, force: true });
-		}
-	});
-
-	it("replaces an unmarked legacy rules block instead of duplicating it", async () => {
-		const tempHome = join(tmpdir(), `test-gemini-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		const geminiDir = join(tempHome, ".gemini");
-		const targetPath = join(geminiDir, "GEMINI.md");
-		try {
-			mkdirSync(geminiDir, { recursive: true });
-			// Pre-versioning install: user notes, then the rules with no markers.
-			writeFileSync(
-				targetPath,
-				`${LEGACY_USER_LINE}\n\n${LEGACY_RULES}\n`,
-			);
-
-			await ensureGlobalGeminiRules(tempHome);
-
-			const content = readFileSync(targetPath, "utf-8");
-			expect(content).toContain(LEGACY_USER_LINE);
-			expect(content.match(/# ACP & Multi-Agent Orchestration Rules/g)?.length).toBe(1);
-			expect(content).toContain("schedule` call is a sleep");
-			expect(content).not.toContain("Always set \\`WaitMsBeforeAsync: 10000\\` (the maximum allowed)");
-		} finally {
-			rmSync(tempHome, { recursive: true, force: true });
-		}
-	});
-
-	it("keeps user instructions that precede the managed block", async () => {		const tempHome = join(tmpdir(), `test-gemini-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		const geminiDir = join(tempHome, ".gemini");
 		const targetPath = join(geminiDir, "GEMINI.md");
 		try {
@@ -102,17 +49,38 @@ describe("ensureGlobalGeminiRules helper", () => {
 			writeFileSync(targetPath, `${LEGACY_USER_LINE}\n`);
 
 			await ensureGlobalGeminiRules(tempHome);
-			await ensureGlobalGeminiRules(tempHome);
 
 			const content = readFileSync(targetPath, "utf-8");
-			expect(content).toContain(LEGACY_USER_LINE);
-			expect(content.match(/# ACP & Multi-Agent Orchestration Rules/g)?.length).toBe(1);
+			expect(content).toBe(`${LEGACY_USER_LINE}\n`);
+			expect(content).not.toContain("T3_ACP_MCP_NODE");
 		} finally {
 			rmSync(tempHome, { recursive: true, force: true });
 		}
 	});
 
-	it("keeps user text that follows a legacy rules block", async () => {
+	it("removes versioned managed ACP block while preserving user instructions before and after", async () => {
+		const tempHome = join(tmpdir(), `test-gemini-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const geminiDir = join(tempHome, ".gemini");
+		const targetPath = join(geminiDir, "GEMINI.md");
+		const trailingNote = "<!-- context7 -->\nUse Context7 MCP.\n<!-- context7 -->\n";
+		try {
+			mkdirSync(geminiDir, { recursive: true });
+			writeFileSync(targetPath, `${LEGACY_USER_LINE}\n\n${MANAGED_V2_BLOCK}\n\n${trailingNote}`);
+
+			await ensureGlobalGeminiRules(tempHome);
+			await ensureGlobalGeminiRules(tempHome); // idempotent
+
+			const content = readFileSync(targetPath, "utf-8");
+			expect(content).toContain(LEGACY_USER_LINE);
+			expect(content).toContain("Use Context7 MCP.");
+			expect(content).not.toContain("agy-multi:acp-rules");
+			expect(content).not.toContain("T3_ACP_MCP_NODE");
+		} finally {
+			rmSync(tempHome, { recursive: true, force: true });
+		}
+	});
+
+	it("removes an unmarked legacy rules block while keeping surrounding user notes", async () => {
 		const tempHome = join(tmpdir(), `test-gemini-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		const geminiDir = join(tempHome, ".gemini");
 		const targetPath = join(geminiDir, "GEMINI.md");
@@ -126,10 +94,50 @@ describe("ensureGlobalGeminiRules helper", () => {
 			const content = readFileSync(targetPath, "utf-8");
 			expect(content).toContain(LEGACY_USER_LINE);
 			expect(content).toContain(trailingNote);
-			expect(content.match(/# ACP & Multi-Agent Orchestration Rules/g)?.length).toBe(1);
+			expect(content).not.toContain("# ACP & Multi-Agent Orchestration Rules");
+			expect(content).not.toContain("T3_ACP_MCP_NODE");
 		} finally {
 			rmSync(tempHome, { recursive: true, force: true });
 		}
+	});
+
+	it("cleanly handles a GEMINI.md that only contained the managed block", () => {
+		expect(removeManagedAcpRules(`${MANAGED_V2_BLOCK}\n`)).toBe("");
+	});
+
+	it("resolves host modes (auto, generic, t3, none) and builds scoped ACP rule blocks", () => {
+		expect(parseAcpHostMode("AUTO")).toBe("auto");
+		expect(parseAcpHostMode("t3")).toBe("t3");
+		expect(parseAcpHostMode("generic")).toBe("generic");
+		expect(parseAcpHostMode("none")).toBe("none");
+		expect(parseAcpHostMode("unknown")).toBeUndefined();
+
+		expect(isT3Host(undefined, {})).toBe(false);
+		expect(isT3Host(undefined, { T3_ACP_MCP_NODE: "/usr/bin/node" })).toBe(true);
+		expect(isT3Host({ clientInfo: { name: "T3 Code" } }, {})).toBe(true);
+		expect(isT3Host({ clientInfo: { name: "Zed" } }, {})).toBe(false);
+
+		expect(resolveAcpHostMode("auto", { clientInfo: { name: "Zed" } }, {})).toBe("generic");
+		expect(resolveAcpHostMode("auto", { clientInfo: { name: "T3 Code" } }, {})).toBe("t3");
+		expect(resolveAcpHostMode("generic", { clientInfo: { name: "T3 Code" } }, { T3_ACP_MCP_NODE: "/x" })).toBe(
+			"generic",
+		);
+		expect(resolveAcpHostMode("t3", undefined, {})).toBe("t3");
+		expect(resolveAcpHostMode("none", { clientInfo: { name: "T3 Code" } }, {})).toBe("none");
+
+		const generic = buildAcpRulesBlock("generic")!;
+		expect(generic).toContain(ACP_RULES_MARKER);
+		expect(generic).toContain("Never tight-poll `manage_task`");
+		expect(generic).toContain("TimerCondition");
+		expect(generic).not.toContain("T3_ACP_MCP_NODE");
+		expect(generic).not.toContain("invoke_subagent");
+
+		const t3 = buildAcpRulesBlock("t3")!;
+		expect(t3).toContain("Never tight-poll `manage_task`");
+		expect(t3).toContain("T3_ACP_MCP_NODE");
+		expect(t3).toContain("invoke_subagent");
+
+		expect(buildAcpRulesBlock("none")).toBeUndefined();
 	});
 
 	it("links shared skills, MCP configs, tokens, hooks, and agents from primary home rather than isolating per account", async () => {

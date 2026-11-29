@@ -31,6 +31,13 @@ import {
 	type JsonRpcResponse,
 } from "./rpc";
 import { buildHandoffPrompt, promptToText, SessionLedger, type SessionState } from "./session-ledger";
+import {
+	ACP_RULES_MARKER,
+	buildAcpRulesBlock,
+	resolveAcpHostMode,
+	type AcpHostMode,
+	type ResolvedAcpHostMode,
+} from "./rules";
 import { TurnSupervisor, type TurnTransport } from "./turn-supervisor";
 
 /** `0` replays the whole conversation: a handoff must not rewrite what the user saw. */
@@ -41,6 +48,10 @@ export interface AcpProxyOptions {
 	extraArgs?: string[];
 	clean?: boolean;
 	skills?: string[];
+	/** ACP rules profile injected per session via `_meta.antigravity.systemPrompt.append` (default: `auto`). */
+	hostMode?: AcpHostMode;
+	/** Progressive minimum wait floors (ms) between daemon-hold continuations. */
+	holdBackoffMs?: readonly number[];
 	maxSwitches?: number;
 	reservePct?: number;
 	compactionThreshold?: number;
@@ -87,6 +98,7 @@ function buildChildNewSessionPayload(options: {
 	additionalDirectories?: string[];
 	skills?: string[];
 	systemPromptAppend?: string;
+	acpRules?: string;
 }): Record<string, unknown> {
 	const payload: Record<string, unknown> = {
 		...(options.baseParams ?? {}),
@@ -106,7 +118,11 @@ function buildChildNewSessionPayload(options: {
 		rawAgy && isRecord(rawAgy.systemPrompt) && typeof rawAgy.systemPrompt.append === "string"
 			? rawAgy.systemPrompt.append
 			: options.systemPromptAppend;
-	const combinedAppend = [existingAppend, skillsBlock].filter(part => Boolean(part && part.trim())).join("\n\n");
+	const rulesBlock =
+		options.acpRules && !(existingAppend && existingAppend.includes(ACP_RULES_MARKER)) ? options.acpRules : "";
+	const combinedAppend = [existingAppend, rulesBlock, skillsBlock]
+		.filter(part => Boolean(part && part.trim()))
+		.join("\n\n");
 
 	if (combinedAppend) {
 		const nextAgy: Record<string, unknown> = {
@@ -189,6 +205,7 @@ class AcpProxy {
 	private readonly extraArgs: string[];
 	private readonly clean: boolean;
 	private readonly defaultSkills?: string[];
+	private readonly hostMode: AcpHostMode;
 	private readonly switchDelayMs: number;
 	private readonly handoffContextChars: number;
 	private readonly sequential: boolean;
@@ -218,6 +235,7 @@ class AcpProxy {
 		this.extraArgs = options.extraArgs ?? [];
 		this.clean = options.clean ?? hasCleanArg(this.extraArgs);
 		this.defaultSkills = options.skills && options.skills.length > 0 ? [...options.skills] : undefined;
+		this.hostMode = options.hostMode ?? "auto";
 		this.switchDelayMs = options.switchDelayMs ?? DEFAULT_SWITCH_DELAY_MS;
 		this.handoffContextChars = options.handoffContextChars ?? DEFAULT_HANDOFF_CONTEXT_CHARS;
 		this.sequential = options.sequential ?? false;
@@ -228,8 +246,17 @@ class AcpProxy {
 		this.ledger = new SessionLedger(options.sessionsPath ?? ACP_SESSIONS_PATH);
 		this.turns = new TurnSupervisor({
 			compactionThreshold: options.compactionThreshold,
+			holdBackoffMs: options.holdBackoffMs,
 			log: this.log,
 		});
+	}
+
+	private resolvedHostMode(): ResolvedAcpHostMode {
+		return resolveAcpHostMode(this.hostMode, this.clientInitialize);
+	}
+
+	private acpRulesBlock(): string | undefined {
+		return buildAcpRulesBlock(this.resolvedHostMode());
 	}
 
 	async start(): Promise<void> {
@@ -247,6 +274,7 @@ class AcpProxy {
 		this.log(
 			`ready — ${this.pool.size} profile(s), ${this.ledger.storedCount} stored session(s), ` +
 				`mode: ${this.sequential ? "sequential" : "pool"}, ` +
+				`host: ${this.hostMode}, ` +
 				`auto-compaction: ${this.turns.compactionThreshold > 0 ? `${this.turns.compactionThreshold} tokens` : "disabled"}`,
 		);
 
@@ -715,6 +743,7 @@ class AcpProxy {
 				additionalDirectories: session.additionalDirectories,
 				skills: session.skills,
 				systemPromptAppend: session.systemPromptAppend,
+				acpRules: this.acpRulesBlock(),
 			}),
 		);
 		if (created.error) throw new AcpRpcError(created.error);
@@ -832,6 +861,7 @@ class AcpProxy {
 			additionalDirectories,
 			skills,
 			systemPromptAppend: meta.systemPromptAppend,
+			acpRules: this.acpRulesBlock(),
 		});
 
 		const candidates = await this.rankCandidates({ allowBlocked: true });
@@ -1096,6 +1126,7 @@ class AcpProxy {
 			additionalDirectories: source.additionalDirectories,
 			skills: source.skills,
 			systemPromptAppend: source.systemPromptAppend,
+			acpRules: this.acpRulesBlock(),
 		});
 		const created = await child.request("session/new", payload);
 		if (created.error) throw new AcpRpcError(created.error);
@@ -1231,6 +1262,7 @@ class AcpProxy {
 							additionalDirectories: session.additionalDirectories,
 							skills: session.skills,
 							systemPromptAppend: session.systemPromptAppend,
+							acpRules: this.acpRulesBlock(),
 						}),
 					);
 					if (created.error) throw new AcpRpcError(created.error);
@@ -1463,6 +1495,7 @@ class AcpProxy {
 							additionalDirectories: session.additionalDirectories,
 							skills: session.skills,
 							systemPromptAppend: session.systemPromptAppend,
+							acpRules: this.acpRulesBlock(),
 						}),
 					);
 					if (created.error) throw new AcpRpcError(created.error);

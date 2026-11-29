@@ -9,10 +9,13 @@ import {
 	daemonHoldPrompt,
 	daemonTaskSignal,
 	DEFAULT_COMPACTION_THRESHOLD,
+	DEFAULT_HOLD_BACKOFF_MS,
 	DEFAULT_MODEL_CONTEXT_WINDOW,
+	holdBackoffFloorMs,
 	nextWaitMs,
 	readLatestTokenUsage,
 	resolveCompactionThreshold,
+	resolveHoldBackoffMs,
 	resolveModelContextWindow,
 	resolveSessionTokenUsage,
 	TurnSupervisor,
@@ -53,10 +56,24 @@ describe("daemon task signals & transcript token helpers", () => {
 		expect(map.size).toBe(0);
 
 		expect(nextWaitMs([9_000, 3_000], 1_000)).toBe(2_000);
+		expect(nextWaitMs([9_000, 3_000], 1_000, 20_000)).toBe(20_000);
 		expect(nextWaitMs([], 1_000)).toBe(15_000);
 		expect(nextWaitMs([10 * 60_000], 0)).toBe(60_000);
+		expect(DEFAULT_HOLD_BACKOFF_MS).toEqual([20_000, 30_000, 45_000, 60_000]);
+		expect(holdBackoffFloorMs(0)).toBe(20_000);
+		expect(holdBackoffFloorMs(1)).toBe(30_000);
+		expect(holdBackoffFloorMs(2)).toBe(45_000);
+		expect(holdBackoffFloorMs(3)).toBe(60_000);
+		expect(holdBackoffFloorMs(9)).toBe(60_000);
+		expect(resolveHoldBackoffMs(undefined, { AGY_MULTI_HOLD_BACKOFF_MS: "0" })).toEqual([]);
+		expect(resolveHoldBackoffMs(undefined, { AGY_MULTI_HOLD_BACKOFF_MS: "100, 250, 500" })).toEqual([100, 250, 500]);
 		expect(DAEMON_HOLD_MAX_MS).toBeLessThanOrEqual(60 * 60 * 1000);
-		expect(daemonHoldPrompt(["conv/t1"])).toContain("Do not end the turn");
+		const holdText = daemonHoldPrompt(["conv/t1"], 45);
+		expect(holdText).toContain("background tasks were still running");
+		expect(holdText).toContain("never poll `manage_task` repeatedly");
+		expect(holdText).toContain("DurationSeconds: 45");
+		expect(holdText).toContain("TimerCondition");
+		expect(holdText).toContain("end this turn immediately");
 	});
 
 	test("reads latest complete token row from large and compacted transcripts", async () => {
@@ -94,10 +111,11 @@ describe("daemon task signals & transcript token helpers", () => {
 });
 
 describe("TurnSupervisor via in-memory TurnTransport adapter", () => {
-	test("holds turns across daemon continuations and enforces max continuation cap in milliseconds", async () => {
+	test("holds turns across daemon continuations with progressive backoff even on short runtime timers", async () => {
 		let clock = 1_000;
+		const sleeps: number[] = [];
 		const supervisor = new TurnSupervisor({
-			maxHoldContinuations: 3,
+			maxHoldContinuations: 4,
 			now: () => clock,
 			sleep: async ms => {
 				clock += ms;
@@ -112,7 +130,8 @@ describe("TurnSupervisor via in-memory TurnTransport adapter", () => {
 			request: async (_method, params) => {
 				const text = (params as { prompt: Array<{ text: string }> }).prompt[0]!.text;
 				prompts.push(text);
-				// Every turn re-arms a 5s timer on conv/task-1 without finishing it.
+				if (prompts.length > 1) sleeps.push(clock);
+				// Every turn re-arms a short 5s timer on conv/task-1 without finishing it.
 				supervisor.handleTurnUpdate({
 					session,
 					kind: "tool_call",
@@ -135,9 +154,14 @@ describe("TurnSupervisor via in-memory TurnTransport adapter", () => {
 		expect(outcome.status).toBe("hold_exhausted");
 		if (outcome.status === "hold_exhausted") {
 			expect(outcome.taskIds).toEqual(["conv/task-1"]);
-			expect(outcome.continuations).toBe(3);
+			expect(outcome.continuations).toBe(4);
 		}
-		expect(prompts).toHaveLength(4); // 1 initial + 3 hold continuations
+		expect(prompts).toHaveLength(5); // 1 initial + 4 hold continuations
+		// Progressive backoff floors: +20s, +30s, +45s, +60s
+		expect(sleeps).toEqual([21_000, 51_000, 96_000, 156_000]);
+		expect(prompts[1]).toContain("DurationSeconds: 30");
+		expect(prompts[2]).toContain("DurationSeconds: 45");
+		expect(prompts[3]).toContain("DurationSeconds: 60");
 		expect(session.activeTurn).toBeUndefined();
 	});
 

@@ -889,7 +889,7 @@ describe("agy-multi ACP proxy (daemon tasks and /multi-usage)", () => {
 		async () => {
 			const f = await fixture(["acct-1"], { agent: FAKE_DAEMON_AGY });
 			const turnsLog = join(f.root, "turns.log");
-			const client = f.proxy([], { FAKE_DAEMON_LOG: turnsLog });
+			const client = f.proxy([], { FAKE_DAEMON_LOG: turnsLog, AGY_MULTI_HOLD_BACKOFF_MS: "0" });
 			try {
 				await client.send<Reply>("initialize", { protocolVersion: 1, clientCapabilities: {} });
 				const created = await client.send<Reply>("session/new", { cwd: f.root, mcpServers: [] });
@@ -1554,6 +1554,8 @@ createInterface({ input: process.stdin }).on("line", line => {
 					const meta = req._meta as { antigravity?: { skills?: unknown; systemPrompt?: { append?: string } } };
 					expect(meta.antigravity?.skills).toBeUndefined();
 					expect(meta.antigravity?.systemPrompt?.append).toContain("Base system append.");
+					expect(meta.antigravity?.systemPrompt?.append).toContain("# ACP Runtime Rules");
+					expect(meta.antigravity?.systemPrompt?.append).not.toContain("T3_ACP_MCP_NODE");
 					expect(meta.antigravity?.systemPrompt?.append).toContain("### Skill: node-skill");
 					expect(meta.antigravity?.systemPrompt?.append).toContain("Follow declared instructions.");
 				}
@@ -1561,6 +1563,72 @@ createInterface({ input: process.stdin }).on("line", line => {
 				await stop(client);
 				await f.cleanup();
 			}
+		},
+		30_000,
+	);
+
+	test(
+		"injects host-scoped ACP rules via _meta.antigravity.systemPrompt.append for generic, --t3, and --no-acp-rules",
+		async () => {
+			const recordMetaAgent = `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const logFile = process.env.FAKE_META_LOG;
+const send = m => process.stdout.write(JSON.stringify(m) + "\\n");
+const lines = createInterface({ input: process.stdin });
+
+lines.on("line", line => {
+  let m;
+  try { m = JSON.parse(line); } catch { return; }
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "fake", version: "1.0.0" }, authMethods: [] } });
+    return;
+  }
+  if (m.method === "session/new") {
+    if (logFile) appendFileSync(logFile, JSON.stringify({ _meta: m.params?._meta ?? null }) + "\\n");
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-1", models: { currentModelId: "gemini-3.8-flash", availableModels: [] } } });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: m.id, result: {} });
+});
+`;
+			const runCase = async (args: string[], clientName?: string) => {
+				const f = await fixture(["acct-a"], { agent: recordMetaAgent });
+				const metaLog = join(f.root, "meta.jsonl");
+				const client = f.proxy(args, { FAKE_META_LOG: metaLog });
+				try {
+					await client.send<Reply>("initialize", {
+						protocolVersion: 1,
+						clientCapabilities: {},
+						...(clientName ? { clientInfo: { name: clientName, version: "1.0.0" } } : {}),
+					});
+					await client.send<Reply>("session/new", { cwd: f.root, mcpServers: [] });
+					const rows = (await readFile(metaLog, "utf8"))
+						.trim()
+						.split("\n")
+						.map(line => JSON.parse(line) as { _meta: { antigravity?: { systemPrompt?: { append?: string } } } | null });
+					return rows[0]?._meta?.antigravity?.systemPrompt?.append;
+				} finally {
+					await stop(client);
+					await f.cleanup();
+				}
+			};
+
+			const genericAppend = await runCase([], "Zed");
+			expect(genericAppend).toContain("# ACP Runtime Rules");
+			expect(genericAppend).toContain("Never tight-poll `manage_task`");
+			expect(genericAppend).not.toContain("T3_ACP_MCP_NODE");
+
+			const t3Explicit = await runCase(["--t3"], "Zed");
+			expect(t3Explicit).toContain("# ACP Runtime Rules");
+			expect(t3Explicit).toContain("T3_ACP_MCP_NODE");
+
+			const t3Auto = await runCase([], "T3 Code");
+			expect(t3Auto).toContain("T3_ACP_MCP_NODE");
+
+			const disabled = await runCase(["--no-acp-rules"], "T3 Code");
+			expect(disabled).toBeUndefined();
 		},
 		30_000,
 	);
