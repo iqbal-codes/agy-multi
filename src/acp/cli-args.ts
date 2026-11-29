@@ -1,3 +1,4 @@
+import { parseAcpHostMode, type AcpHostMode } from "./rules";
 import type { AcpProxyOptions } from "./server";
 
 /** Pulls `--name <value>` / `--name=<value>` out of argv, leaving the rest intact. */
@@ -79,18 +80,34 @@ function hasCleanCustomizationFlag(args: string[]): boolean {
 export function parseAcpProxyOptions(rawArgs: string[]): AcpProxyOptions {
 	const clean = hasCleanCustomizationFlag(rawArgs);
 	const sequential = rawArgs.includes("--sequential");
+	const forceT3 = rawArgs.includes("--t3");
+	const disableAcpRules = rawArgs.includes("--no-acp-rules");
 
 	const withoutFlags = rawArgs.filter(
 		(arg: string) =>
 			arg !== "--" &&
 			arg !== "--clean" &&
 			arg !== "--allow-account-pool" &&
-			arg !== "--sequential",
+			arg !== "--sequential" &&
+			arg !== "--t3" &&
+			arg !== "--no-acp-rules",
 	);
-	const { value: switchDelay, rest: pacedArgs } = extractFlagArg(withoutFlags, "--switch-delay");
+	const { value: rawHost, rest: hostFreeArgs } = extractFlagArg(withoutFlags, "--host");
+	const { value: switchDelay, rest: pacedArgs } = extractFlagArg(hostFreeArgs, "--switch-delay");
 	const { value: handoffContext, rest: replayArgs } = extractFlagArg(pacedArgs, "--handoff-context");
 	const { values: rawSkills, rest: skillFreeArgs } = extractAllFlagArgs(replayArgs, "--skills");
 	const { threshold, remainingArgs } = extractCompactionThresholdArg(skillFreeArgs);
+
+	let hostMode: AcpHostMode | undefined;
+	if (rawHost !== undefined) {
+		const parsed = parseAcpHostMode(rawHost);
+		if (!parsed) {
+			throw new Error(`invalid --host value "${rawHost}"; expected auto, generic, t3, or none`);
+		}
+		hostMode = parsed;
+	}
+	if (forceT3) hostMode = "t3";
+	if (disableAcpRules) hostMode = "none";
 
 	const skills = rawSkills
 		.flatMap(entry => entry.split(","))
@@ -112,6 +129,7 @@ export function parseAcpProxyOptions(rawArgs: string[]): AcpProxyOptions {
 	return {
 		...(clean ? { clean: true } : {}),
 		...(skills.length > 0 ? { skills } : {}),
+		...(hostMode !== undefined ? { hostMode } : {}),
 		compactionThreshold: threshold,
 		extraArgs,
 		sequential,

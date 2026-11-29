@@ -11,6 +11,9 @@ const MAX_WAIT_MS = 60_000;
 /** Poll slice while sleeping during a daemon hold so `session/cancel` responds promptly. */
 const CANCEL_POLL_SLICE_MS = 250;
 
+/** Progressive minimum wait floor between daemon-hold continuations (20s -> 30s -> 45s -> 60s). */
+export const DEFAULT_HOLD_BACKOFF_MS: readonly number[] = [20_000, 30_000, 45_000, 60_000];
+
 export const DAEMON_HOLD_MAX_CONTINUATIONS = 120;
 export const DAEMON_HOLD_MAX_MS = 60 * 60 * 1000;
 export const DEFAULT_COMPACTION_THRESHOLD = 300_000;
@@ -80,26 +83,63 @@ export function applyDaemonSignal(
 	if (waitUntil !== undefined) tasks.set(signal.taskId, { waitUntil });
 }
 
-/** Sleep until the soonest runtime timer, bounded by `MAX_WAIT_MS`. */
-export function nextWaitMs(taskWaits: Iterable<number>, now: number): number {
+/**
+ * Resolves progressive daemon-hold backoff floors in milliseconds.
+ * Precedence: explicit option -> `AGY_MULTI_HOLD_BACKOFF_MS` env -> `DEFAULT_HOLD_BACKOFF_MS`.
+ * Set to `[]` or `"0"` / `"none"` to disable the minimum floor.
+ */
+export function resolveHoldBackoffMs(
+	optionValue?: readonly number[],
+	env: Record<string, string | undefined> = process.env,
+): readonly number[] {
+	if (optionValue !== undefined) {
+		return optionValue.filter(ms => Number.isFinite(ms) && ms >= 0).map(ms => Math.min(ms, MAX_WAIT_MS));
+	}
+	const raw = env.AGY_MULTI_HOLD_BACKOFF_MS?.trim();
+	if (raw !== undefined && raw !== "") {
+		const lower = raw.toLowerCase();
+		if (lower === "0" || lower === "none" || lower === "off") return [];
+		const parsed = raw
+			.split(",")
+			.map(part => Number.parseInt(part.trim(), 10))
+			.filter(ms => Number.isFinite(ms) && ms >= 0)
+			.map(ms => Math.min(ms, MAX_WAIT_MS));
+		if (parsed.length > 0) return parsed;
+	}
+	return DEFAULT_HOLD_BACKOFF_MS;
+}
+
+/** Minimum wait floor (ms) for continuation index `continuations` (0-based). */
+export function holdBackoffFloorMs(
+	continuations: number,
+	schedule: readonly number[] = DEFAULT_HOLD_BACKOFF_MS,
+): number {
+	if (schedule.length === 0) return 0;
+	const index = Math.max(0, Math.min(continuations, schedule.length - 1));
+	return Math.min(Math.max(0, schedule[index]!), MAX_WAIT_MS);
+}
+
+/** Sleep until the soonest runtime timer, honoring `minWaitMs` and bounded by `MAX_WAIT_MS`. */
+export function nextWaitMs(taskWaits: Iterable<number>, now: number, minWaitMs = 0): number {
 	let soonest: number | undefined;
 	for (const until of taskWaits) {
 		const remaining = Math.max(0, until - now);
 		if (soonest === undefined || remaining < soonest) soonest = remaining;
 	}
-	return Math.min(soonest ?? DEFAULT_POLL_MS, MAX_WAIT_MS);
+	const base = soonest ?? DEFAULT_POLL_MS;
+	return Math.min(Math.max(base, Math.max(0, minWaitMs)), MAX_WAIT_MS);
 }
 
 /** Sent to the child when its turn ended while a daemon task was still running. */
-export function daemonHoldPrompt(taskIds: ReadonlyArray<string>): string {
+export function daemonHoldPrompt(taskIds: ReadonlyArray<string>, nextWaitSeconds = 30): string {
+	const waitSeconds = Math.max(15, Math.min(60, Math.round(nextWaitSeconds)));
 	return [
 		`Your last turn ended while these background tasks were still running: ${taskIds.join(", ")}.`,
-		"ACP is turn-based: once the turn closes nothing wakes you, so a pending task is never resumed.",
-		'Call `manage_task` with Action "status" for each id and keep working:',
+		"ACP is turn-based: the proxy held this turn open while waiting so no tokens were spent sleeping.",
+		'Call `manage_task` with Action "status" ONCE for each id — never poll `manage_task` repeatedly in the same turn:',
 		"- if a task finished, report its result and continue the task;",
-		"- if it is still running, keep waiting (short `schedule` timers) until it finishes;",
+		`- if it is still running, call \`schedule\` with \`DurationSeconds: ${waitSeconds}\` and \`TimerCondition: "<taskId>"\`, then end this turn immediately (call no more tools) so the proxy waits at zero token cost;`,
 		'- if you deliberately abandon it, terminate it with Action "kill" and say so.',
-		"Do not end the turn while any of these tasks is still running.",
 	].join("\n");
 }
 
@@ -256,6 +296,7 @@ export interface TurnSupervisorOptions {
 	compactionTimeoutMs?: number;
 	maxHoldContinuations?: number;
 	maxHoldMs?: number;
+	holdBackoffMs?: readonly number[];
 	now?: () => number;
 	sleep?: (ms: number) => Promise<void>;
 	log?: (line: string) => void;
@@ -277,6 +318,7 @@ export class TurnSupervisor {
 	private readonly compactionTimeoutMs: number;
 	private readonly maxHoldContinuations: number;
 	private readonly maxHoldMs: number;
+	private readonly holdBackoffMs: readonly number[];
 	private readonly now: () => number;
 	private readonly sleep: (ms: number) => Promise<void>;
 	private readonly log: (line: string) => void;
@@ -287,6 +329,7 @@ export class TurnSupervisor {
 		this.compactionTimeoutMs = options.compactionTimeoutMs ?? COMPACTION_TIMEOUT_MS;
 		this.maxHoldContinuations = options.maxHoldContinuations ?? DAEMON_HOLD_MAX_CONTINUATIONS;
 		this.maxHoldMs = options.maxHoldMs ?? DAEMON_HOLD_MAX_MS;
+		this.holdBackoffMs = resolveHoldBackoffMs(options.holdBackoffMs);
 		this.now = options.now ?? Date.now;
 		this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
 		this.log = options.log ?? (() => {});
@@ -439,11 +482,13 @@ export class TurnSupervisor {
 					return { status: "hold_exhausted", taskIds, continuations, turn };
 				}
 
+				const floorMs = holdBackoffFloorMs(continuations, this.holdBackoffMs);
 				const waitMs = nextWaitMs(
 					[...turn.daemonTasks.values()].flatMap(task =>
 						task.waitUntil === undefined ? [] : [task.waitUntil],
 					),
 					this.now(),
+					floorMs,
 				);
 				this.log(
 					`turn ended with ${taskIds.length} background task(s) still running (${taskIds.join(", ")}); holding ${waitMs}ms before resuming`,
@@ -452,11 +497,13 @@ export class TurnSupervisor {
 				if (session.cancelled) break;
 
 				continuations += 1;
+				const nextFloorMs = holdBackoffFloorMs(continuations, this.holdBackoffMs);
+				const nextWaitSeconds = nextFloorMs > 0 ? Math.round(nextFloorMs / 1000) : 30;
 				turn.daemonTasks.clear();
 				turn.suppressUserChunk = true;
 				response = await transport.request("session/prompt", {
 					sessionId: session.childSessionId,
-					prompt: [{ type: "text", text: daemonHoldPrompt(taskIds) }],
+					prompt: [{ type: "text", text: daemonHoldPrompt(taskIds, nextWaitSeconds) }],
 				});
 			}
 

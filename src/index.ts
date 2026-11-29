@@ -91,9 +91,11 @@ Usage:
   agy-multi multi-usage [--profile <slug>] [--refresh]
   agy-multi models [--profile <slug>] [--refresh]
   agy-multi usage [--daily | --weekly | --monthly] [--profile <slug>] [--json]
-  agy-multi acp [--sequential] [--clean] [--skills <list>]
+  agy-multi acp [--host <auto|generic|t3|none>] [--t3] [--no-acp-rules]
+                [--sequential] [--clean] [--skills <list>]
                 [--compaction-threshold <tokens>] [--switch-delay <seconds>]
                 [--handoff-context <chars>] [-- agy acp args...]
+  agy-multi t3acp [acp options...]   (shorthand for: agy-multi acp --host t3)
   agy-multi run --prompt <text> [--clean] [--no-skills] [--skills <list>]
                  [--system-prompt <text|file>] [--append-system-prompt <text|file>]
                  [--conversation <id>] [--model <id>] [--profile <slug>]
@@ -113,6 +115,9 @@ Sync & Quota:
   mode. --refresh probes all accounts in parallel on demand.
 
 ACP Options:
+  --host <auto|generic|t3|none>  ACP rules profile injected per session (default: auto; auto-detects T3 Code).
+  --t3                           Shorthand for --host t3 (same as \`agy-multi t3acp\`).
+  --no-acp-rules                 Shorthand for --host none (disable ACP rule injection).
   --clean                        Bypasses ambient user skills, MCP servers, plugins, and rules.
   --skills <list>                Comma-separated skill names or directories to inject per session.
   --compaction-threshold <tokens> Auto-compacts conversation when context reaches this limit (default: 300000, 0 to disable).
@@ -132,9 +137,10 @@ are never modified.
 
 async function main(): Promise<void> {
 	const rawArgs = Bun.argv.slice(2);
-	if (rawArgs[0] === "acp" && rawArgs[1] !== "--help" && rawArgs[1] !== "-h") {
+	if ((rawArgs[0] === "acp" || rawArgs[0] === "t3acp") && rawArgs[1] !== "--help" && rawArgs[1] !== "-h") {
 		await ensureAgy({ autoInstall: true });
-		await runAcpProxy(parseAcpProxyOptions(rawArgs.slice(1)));
+		const acpArgs = rawArgs[0] === "t3acp" ? ["--host", "t3", ...rawArgs.slice(1)] : rawArgs.slice(1);
+		await runAcpProxy(parseAcpProxyOptions(acpArgs));
 		return;
 	}
 
