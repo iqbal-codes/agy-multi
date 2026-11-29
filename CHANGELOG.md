@@ -6,6 +6,14 @@ published only by running `.github/workflows/release.yml` via `workflow_dispatch
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-29
+
+### Added
+
+- **acp**: scope ACP rules per session with host modes and enforce daemon hold backoff (#16)
+
+[Full Changelog](https://github.com/iqbal-codes/agy-multi/compare/v1.4.0...v1.5.0)
+
 ## [1.4.0] - 2026-11-26
 
 ### Added
