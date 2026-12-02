@@ -1,0 +1,61 @@
+version: 1
+name: agy-multi
+default_branch: main
+concurrency: 2
+orchestrator_agent: orchestrator
+
+guardrails:
+  max_delegations: 16
+  max_fix_loops: 3
+  max_budget_usd: 15.0
+  require_human_merge: false
+  merge_policy:
+    mode: auto_when_verified # human_only | auto_when_verified (HOTL) | always_auto
+    method: squash
+    require_artifacts:
+      - qa_report
+      - review_handoff
+    require_qa_pass: true
+    require_review_approved: true
+    min_confidence: 0.85
+    max_fix_loops_for_auto_merge: 2
+    never_auto_merge_paths:
+      - ".animus/**"
+      - "**/migrations/**"
+      - "**/auth/**"
+      - "**/*auth*"
+      - "**/billing/**"
+      - "**/*billing*"
+      - ".github/workflows/**"
+  completion_rules: []
+
+workspace:
+  hooks:
+    setup: "bun install --frozen-lockfile"
+  retention:
+    worktree_grace_days: 7
+    binary_artifact_days: 30
+    max_binary_mb: 2048
+
+mcps: {}
+
+triggers:
+  - id: github-issues
+    type: github_poll
+    enabled: true
+    interval_seconds: 120
+    repo: "iqbal-codes/agy-multi"
+    query: "is:issue is:open label:animus:ready"
+    comment_on_escalation: true
+  - id: nightly-retro
+    type: cron
+    enabled: false
+    schedule: "0 2 * * *"
+    action: retrospective
+
+retrospective:
+  agent: retrospective
+  on_anomaly:
+    min_fix_loops: 2
+    on_failure: true
+    on_escalation: true

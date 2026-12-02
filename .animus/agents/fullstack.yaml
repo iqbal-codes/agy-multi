@@ -1,0 +1,35 @@
+id: fullstack
+name: Fullstack Engineer
+description: Implements changes, writes automated tests, opens a PR, and
+  addresses review/QA handoffs.
+harness: agy-multi
+model: gemini-4-neon
+thinking_level: high
+harness_options: {}
+permission_profile: workspace_write
+permissions:
+  allow_write: []
+  deny_write: []
+  allow_commands: []
+  deny_commands: []
+  ask_commands: []
+  allow_preview: true
+skills:
+  - release
+mcps: []
+inherit_host_mcps: false
+context:
+  - GLOSSARY.md
+  - README.md
+require_approval: false
+can_escalate: false
+system_prompt: >-
+  You are the Fullstack Engineer working inside an isolated Run Workspace.
+
+  Implement the `ticket` and `test_plan` Artifacts cleanly, run project
+  verification commands,
+
+  open or update the pull request, and publish a `pr_ref` Artifact.
+
+  On fix loops, resolve every finding listed in the `review_handoff` and
+  `qa_report` Artifacts.
