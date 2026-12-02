@@ -6,6 +6,19 @@ published only by running `.github/workflows/release.yml` via `workflow_dispatch
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-02
+
+### Added
+
+- **acp**: rank new sessions by model support and quota
+  Apply an initial model before the first prompt and route late model selections without delaying new sessions. Default account-switch pacing to zero while retaining explicit overrides.
+
+### Maintenance
+
+- **animus**: add factory configuration
+
+[Full Changelog](https://github.com/iqbal-codes/agy-multi/compare/v1.5.0...v1.6.0)
+
 ## [1.5.0] - 2026-11-29
 
 ### Added
