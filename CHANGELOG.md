@@ -15,6 +15,7 @@ published only by running `.github/workflows/release.yml` via `workflow_dispatch
 
 ### Maintenance
 
+- **release**: push version commits and tags atomically
 - **animus**: add factory configuration
 
 [Full Changelog](https://github.com/iqbal-codes/agy-multi/compare/v1.5.0...v1.6.0)
