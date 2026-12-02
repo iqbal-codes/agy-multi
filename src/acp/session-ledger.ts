@@ -59,6 +59,9 @@ export interface SessionState {
 	systemPromptAppend?: string;
 	modelId?: string;
 	history: HistoryEntry[];
+	/** Model selection can still choose the account for a newly created session. */
+	initialModelRouting?: boolean;
+	modelChange?: Promise<void>;
 	activeTurn?: TurnState;
 	needsHandoff?: boolean;
 	handoffSessionReady?: boolean;

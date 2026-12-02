@@ -121,7 +121,7 @@ ACP Options:
   --clean                        Bypasses ambient user skills, MCP servers, plugins, and rules.
   --skills <list>                Comma-separated skill names or directories to inject per session.
   --compaction-threshold <tokens> Auto-compacts conversation when context reaches this limit (default: 300000, 0 to disable).
-  --switch-delay <seconds>       Pause before handing a turn to another account (default: 10).
+  --switch-delay <seconds>       Pause before handing a turn to another account (default: ${DEFAULT_SWITCH_DELAY_MS / 1000}).
   --handoff-context <chars>      Cap the transcript replayed when a conversation cannot be resumed (default: all of it).
   --sequential                   Keep only one account active at a time; no background probing.
 

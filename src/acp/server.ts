@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { AccountPool } from "../account-pool";
+import { AccountPool, type PoolRankOptions } from "../account-pool";
 import { classifyAcpError, isModelUnsupportedError, isSessionLostError } from "../classify";
 import { exists, isRecord } from "../fs-utils";
 import { buildSkillsBlock, findSkill, listUserSkills } from "../injection";
@@ -57,7 +57,7 @@ export interface AcpProxyOptions {
 	compactionThreshold?: number;
 	sessionsPath?: string;
 	log?: (line: string) => void;
-	/** Pause before handing a turn to another account (default: 10s). */
+	/** Pause before handing a turn to another account (default: 0 ms). */
 	switchDelayMs?: number;
 	/** Character budget for replaying the conversation into a fresh backend session (`0` = full). */
 	handoffContextChars?: number;
@@ -373,6 +373,10 @@ class AcpProxy {
 	private async handleClientRequest(request: JsonRpcRequest): Promise<void> {
 		this.activeClientRequests++;
 		try {
+			const sessionId = isRecord(request.params) ? readString(request.params.sessionId) : undefined;
+			const session = sessionId ? this.ledger.get(sessionId) : undefined;
+			while (session?.modelChange) await session.modelChange.catch(() => {});
+
 			switch (request.method) {
 				case "initialize":
 					return await this.onInitialize(request);
@@ -768,7 +772,7 @@ class AcpProxy {
 	// ---------------------------------------------------------------------
 
 	private async rankCandidates(
-		options: { modelId?: string; exclude?: string[]; allowBlocked?: boolean; prefer?: string[] } = {},
+		options: Pick<PoolRankOptions, "modelId" | "exclude" | "allowBlocked" | "prefer" | "preferQuota"> = {},
 	): Promise<Profile[]> {
 		return await this.pool.rankCandidates({
 			...options,
@@ -799,14 +803,14 @@ class AcpProxy {
 		void this.probes.refreshModels(profile).catch(() => {});
 	}
 
-	private async recordFailure(profile: Profile, session: SessionState | undefined, kind: FailureKind): Promise<void> {
+	private async recordFailure(profile: Profile, modelId: string | undefined, kind: FailureKind): Promise<void> {
 		const usageSnapshot = kind === "quota" ? await this.getUsage(profile, true) : undefined;
 		const { blockedUntil } = await this.pool.recordFailure(profile.slug, kind, {
-			modelId: session?.modelId,
+			modelId,
 			usageSnapshot,
 		});
 		if (blockedUntil !== undefined) {
-			const family = familyForModel(session?.modelId);
+			const family = familyForModel(modelId);
 			this.log(`blocked ${profile.slug}:${family} until ${new Date(blockedUntil).toISOString()}`);
 		}
 	}
@@ -850,6 +854,12 @@ class AcpProxy {
 		const params = isRecord(request.params) ? request.params : {};
 		const cwd = readString(params.cwd);
 		if (!cwd) throw new Error("session/new requires an absolute cwd");
+		const modelOption = Array.isArray(params.configOptions)
+			? params.configOptions.find(
+				(option): option is Record<string, unknown> => isRecord(option) && option.configId === "model",
+			)
+			: undefined;
+		const requestedModel = readString(modelOption?.value)?.trim() || undefined;
 		const mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
 		const additionalDirectories = readStringArray(params.additionalDirectories);
 		const meta = readAntigravityMeta(params);
@@ -864,22 +874,36 @@ class AcpProxy {
 			acpRules: this.acpRulesBlock(),
 		});
 
-		const candidates = await this.rankCandidates({ allowBlocked: true });
-		if (!candidates.length) throw this.noUsableAccountError();
+		const ranking = {
+			modelId: requestedModel,
+			preferQuota: Boolean(requestedModel),
+			allowBlocked: !requestedModel,
+		};
+		let candidates = await this.rankCandidates(ranking);
+		if (!candidates.length) {
+			if (requestedModel) throw new Error(`no available account supports model ${requestedModel}`);
+			throw this.noUsableAccountError();
+		}
 		let lastError: unknown;
-		for (const profile of candidates.slice(0, Math.min(candidates.length, 3))) {
+		const attempted: string[] = [];
+		while (candidates.length > 0 && attempted.length < 3) {
+			const profile = candidates[0]!;
+			attempted.push(profile.slug);
 			try {
 				const child = await this.ensureChild(profile);
 				await child.initialize(this.clientInitialize);
 				const response = await child.request("session/new", payload);
 				if (response.error) throw new AcpRpcError(response.error);
-				const result = isRecord(response.result) ? response.result : {};
+				let result = isRecord(response.result) ? response.result : {};
 				const childSessionId = readString(result.sessionId);
 				if (!childSessionId) throw new Error("agent returned no sessionId for session/new");
 
 				this.catalog.discoverFromAcpResult(profile, result);
+				if (requestedModel) {
+					result = await this.applyInitialModel(child, childSessionId, requestedModel, result);
+				}
 				const models = isRecord(result.models) ? result.models : undefined;
-				const modelId = models && typeof models.currentModelId === "string" ? models.currentModelId : undefined;
+				const modelId = requestedModel ?? readString(models?.currentModelId);
 				const session = this.ledger.create({
 					profile: profile.slug,
 					childSessionId,
@@ -891,6 +915,7 @@ class AcpProxy {
 					modelId,
 					bufferPendingOut: true,
 				});
+				session.initialModelRouting = true;
 				child.loadedSessions.add(childSessionId);
 				await this.ledger.save();
 
@@ -905,12 +930,54 @@ class AcpProxy {
 				return;
 			} catch (error) {
 				const raw = error instanceof AcpRpcError ? error.rpcError : error;
-				await this.recordFailure(profile, undefined, classifyAcpError(raw));
+				if (requestedModel && error instanceof AcpRpcError && isModelUnsupportedError(raw)) {
+					await this.markModelUnsupported(profile, requestedModel);
+				}
+				await this.recordFailure(profile, requestedModel, classifyAcpError(raw));
 				this.log(`session/new failed on ${profile.slug}: ${errorMessage(error)}`);
 				lastError = error;
+				candidates = requestedModel
+					? await this.rankCandidates({ ...ranking, exclude: attempted })
+					: candidates.slice(1);
 			}
 		}
 		throw lastError ?? new Error("session/new failed");
+	}
+
+	private async applyInitialModel(
+		child: AcpChild,
+		sessionId: string,
+		modelId: string,
+		result: Record<string, unknown>,
+	): Promise<Record<string, unknown>> {
+		const options = Array.isArray(result.configOptions) ? result.configOptions : [];
+		const selector = options.find(
+			(option): option is Record<string, unknown> => isRecord(option) && option.id === "model",
+		);
+		const models = isRecord(result.models) ? result.models : undefined;
+		if ((selector?.currentValue ?? models?.currentModelId) === modelId) return result;
+
+		try {
+			const response = selector
+				? await child.request("session/set_config_option", { sessionId, configId: "model", value: modelId })
+				: await child.request("session/set_model", { sessionId, modelId });
+			if (response.error) throw new AcpRpcError(response.error);
+			const applied = isRecord(response.result) ? response.result : {};
+			const nextResult = { ...result };
+			if (models) nextResult.models = { ...models, currentModelId: modelId };
+			if (Array.isArray(applied.configOptions)) {
+				nextResult.configOptions = applied.configOptions;
+			} else if (selector) {
+				nextResult.configOptions = options.map(option =>
+					option === selector ? { ...selector, currentValue: modelId } : option,
+				);
+			}
+			return nextResult;
+		} catch (error) {
+			this.ledger.takeUnknownUpdates(child.slug, sessionId);
+			this.closePreviousChildSession(child.slug, sessionId);
+			throw error;
+		}
 	}
 
 	private async onSessionLoad(request: JsonRpcRequest, resume: boolean): Promise<void> {
@@ -1181,18 +1248,20 @@ class AcpProxy {
 		const params = isRecord(request.params) ? request.params : {};
 		const sessionId = readString(params.sessionId);
 		const session = sessionId ? this.ledger.get(sessionId) : undefined;
-		if (session && request.method === "session/set_model") {
-			const modelId = readString(params.modelId);
-			if (modelId) {
-				await this.handleModelChangeRequest(request, session, modelId, params);
-				return;
+		const modelId = request.method === "session/set_model"
+			? readString(params.modelId)
+			: request.method === "session/set_config_option" && params.configId === "model"
+				? readString(params.value)
+				: undefined;
+		if (session && modelId) {
+			const change = this.handleModelChangeRequest(request, session, modelId, params);
+			session.modelChange = change;
+			try {
+				await change;
+			} finally {
+				delete session.modelChange;
 			}
-		}
-		if (session && request.method === "session/set_config_option") {
-			if (readString(params.configId) === "model" && typeof params.value === "string") {
-				await this.handleModelChangeRequest(request, session, params.value, params);
-				return;
-			}
+			return;
 		}
 
 		const child = session ? await this.ensureSessionChild(session) : await this.ensureControlChild();
@@ -1209,14 +1278,15 @@ class AcpProxy {
 		modelId: string,
 		params: Record<string, unknown>,
 	): Promise<void> {
-		session.modelId = modelId;
-		session.record.updatedAt = new Date().toISOString();
 		const currentProfile = this.pool.get(session.profile);
 		const family = familyForModel(modelId);
+		const initialCandidates = session.initialModelRouting
+			? await this.rankCandidates({ modelId, preferQuota: true })
+			: [];
 
 		let unsupportedOnCurrent = false;
 		let lastUnsupportedError: AcpRpcError | undefined;
-		if (currentProfile) {
+		if (currentProfile && !initialCandidates.length) {
 			const currentModels = await this.probes.models(currentProfile);
 			if (currentModels) this.catalog.remember(currentModels);
 			unsupportedOnCurrent =
@@ -1224,10 +1294,12 @@ class AcpProxy {
 				(await this.pool.isReservedFor(currentProfile.slug, modelId, { sequential: this.sequential }));
 		}
 
-		if (currentProfile && !unsupportedOnCurrent) {
+		if (currentProfile && !initialCandidates.length && !unsupportedOnCurrent) {
 			const child = await this.ensureSessionChild(session);
 			const response = await child.request(request.method, { ...params, sessionId: session.childSessionId });
 			if (!response.error) {
+				session.modelId = modelId;
+				session.record.updatedAt = new Date().toISOString();
 				if (this.pool.isBlocked(currentProfile.slug, family) || (await this.isLowQuota(currentProfile, family))) {
 					session.needsHandoff = true;
 					session.handoffSessionReady = false;
@@ -1246,62 +1318,27 @@ class AcpProxy {
 		}
 
 		const exclude = currentProfile ? [currentProfile.slug] : undefined;
-		const candidates = await this.rankCandidates({ modelId, exclude, allowBlocked: false });
+		let candidates = initialCandidates.length
+			? initialCandidates
+			: await this.rankCandidates({ modelId, exclude });
 
 		if (session.history.length === 0) {
-			for (const candidate of candidates.slice(0, Math.min(candidates.length, 3))) {
+			const attempted: string[] = [];
+			while (candidates.length > 0 && attempted.length < 3) {
+				const candidate = candidates[0]!;
+				attempted.push(candidate.slug);
 				try {
-					await this.paceAccountSwitch(session.profile, candidate.slug);
-					const nextChild = await this.ensureChild(candidate);
-					await nextChild.initialize(this.clientInitialize);
-					const created = await nextChild.request(
-						"session/new",
-						buildChildNewSessionPayload({
-							cwd: session.cwd,
-							mcpServers: session.mcpServers,
-							additionalDirectories: session.additionalDirectories,
-							skills: session.skills,
-							systemPromptAppend: session.systemPromptAppend,
-							acpRules: this.acpRulesBlock(),
-						}),
-					);
-					if (created.error) throw new AcpRpcError(created.error);
-					const createdResult = isRecord(created.result) ? created.result : {};
-					const createdId = readString(createdResult.sessionId);
-					if (!createdId) throw new Error("agent returned no sessionId for session/new");
-					this.catalog.discoverFromAcpResult(candidate, createdResult);
-
-					const apply = await nextChild.request(request.method, { ...params, sessionId: createdId });
-					if (apply.error) {
-						nextChild.loadedSessions.delete(createdId);
-						void nextChild.request("session/close", { sessionId: createdId }).catch(() => {});
-						this.releaseCandidates.add(candidate.slug);
-						if (isModelUnsupportedError(apply.error)) {
-							lastUnsupportedError = new AcpRpcError(apply.error);
-							await this.markModelUnsupported(candidate, modelId);
-							continue;
-						}
-						throw new AcpRpcError(apply.error);
-					}
-
-					const { previousProfile, previousChildId } = this.ledger.rebind(session, {
-						profile: candidate.slug,
-						childSessionId: createdId,
-						needsHandoff: false,
-						handoffSessionReady: false,
-					});
-					nextChild.loadedSessions.add(createdId);
-					this.closePreviousChildSession(previousProfile, previousChildId);
-					this.log(`switched session ${session.id} to ${candidate.slug} for model ${modelId}`);
-					await this.ledger.save();
-					const enriched = await this.enrichModelPayload(apply.result ?? {}, candidate.slug);
-					this.respond(request.id, enriched);
+					await this.setModelOnEmptySession(request, session, candidate, modelId, params);
 					return;
 				} catch (error) {
 					if (!(error instanceof AcpRpcError) || !isModelUnsupportedError(error.rpcError)) {
 						throw error;
 					}
 					lastUnsupportedError = error;
+					await this.markModelUnsupported(candidate, modelId);
+					candidates = session.initialModelRouting
+						? await this.rankCandidates({ modelId, preferQuota: true, exclude: attempted })
+						: candidates.slice(1);
 				}
 			}
 			if (lastUnsupportedError) throw lastUnsupportedError;
@@ -1309,6 +1346,8 @@ class AcpProxy {
 		}
 
 		if (candidates.length > 0) {
+			session.modelId = modelId;
+			session.record.updatedAt = new Date().toISOString();
 			session.needsHandoff = true;
 			session.handoffSessionReady = false;
 			await this.ledger.save();
@@ -1318,6 +1357,69 @@ class AcpProxy {
 		}
 		if (lastUnsupportedError) throw lastUnsupportedError;
 		throw new Error(`no available account supports model ${modelId}`);
+	}
+
+	private async setModelOnEmptySession(
+		request: JsonRpcRequest,
+		session: SessionState,
+		profile: Profile,
+		modelId: string,
+		params: Record<string, unknown>,
+	): Promise<void> {
+		const switching = session.profile !== profile.slug;
+		if (switching && !session.initialModelRouting) await this.paceAccountSwitch(session.profile, profile.slug);
+		const child = switching ? await this.ensureChild(profile) : await this.ensureSessionChild(session);
+		let childSessionId = session.childSessionId;
+		if (switching) {
+			await child.initialize(this.clientInitialize);
+			const payload = buildChildNewSessionPayload({
+				cwd: session.cwd,
+				mcpServers: session.mcpServers,
+				additionalDirectories: session.additionalDirectories,
+				skills: session.skills,
+				systemPromptAppend: session.systemPromptAppend,
+				acpRules: this.acpRulesBlock(),
+			});
+			const created = await child.request("session/new", payload);
+			if (created.error) throw new AcpRpcError(created.error);
+			const result = isRecord(created.result) ? created.result : {};
+			const createdId = readString(result.sessionId);
+			if (!createdId) throw new Error("agent returned no sessionId for session/new");
+			childSessionId = createdId;
+			this.catalog.discoverFromAcpResult(profile, result);
+		}
+
+		let result: unknown;
+		try {
+			const applied = await child.request(request.method, { ...params, sessionId: childSessionId });
+			if (applied.error) throw new AcpRpcError(applied.error);
+			result = applied.result;
+		} catch (error) {
+			if (switching) {
+				this.ledger.takeUnknownUpdates(profile.slug, childSessionId);
+				this.closePreviousChildSession(profile.slug, childSessionId);
+			}
+			throw error;
+		}
+
+		session.modelId = modelId;
+		session.record.updatedAt = new Date().toISOString();
+		if (switching) {
+			const { previousProfile, previousChildId } = this.ledger.rebind(session, {
+				profile: profile.slug,
+				childSessionId,
+				needsHandoff: false,
+				handoffSessionReady: false,
+			});
+			child.loadedSessions.add(childSessionId);
+			this.closePreviousChildSession(previousProfile, previousChildId);
+			this.log(`switched session ${session.id} to ${profile.slug} for model ${modelId}`);
+		}
+		await this.ledger.save();
+		this.respond(request.id, await this.enrichModelPayload(result ?? {}, profile.slug));
+		for (const message of this.ledger.takeUnknownUpdates(profile.slug, childSessionId)) {
+			this.handleAgentNotification(child, message);
+		}
 	}
 
 	// ---------------------------------------------------------------------
@@ -1349,6 +1451,7 @@ class AcpProxy {
 			return;
 		}
 
+		session.initialModelRouting = false;
 		session.history.push({ role: "user", text: userText });
 		const family = familyForModel(session.modelId);
 		const current = this.pool.get(session.profile);
@@ -1585,7 +1688,7 @@ class AcpProxy {
 					`prompt failed on ${profile.slug}: ${isLost ? "session_lost" : isUnsupportedModel ? "model_unsupported" : kind}: ${error.message}`,
 				);
 				if (!isLost && !isUnsupportedModel) {
-					await this.recordFailure(profile, session, kind);
+					await this.recordFailure(profile, session.modelId, kind);
 				}
 				if (isUnsupportedModel && session.modelId) {
 					await this.markModelUnsupported(profile, session.modelId);

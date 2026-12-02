@@ -110,8 +110,8 @@ export const USAGE_TTL_MS = 5 * 60_000;
 /** Model capability cache TTL (12 hours). */
 export const MODELS_TTL_MS = 12 * 60 * 60_000;
 
-/** Default pause before handing a turn to another account (10 seconds). */
-export const DEFAULT_SWITCH_DELAY_MS = 10_000;
+/** Pause before handing a turn to another account when the flag is omitted. */
+export const DEFAULT_SWITCH_DELAY_MS = 0;
 
 /** Default pause between probes (0ms: probes run in parallel by default). */
 export const PROBE_SPACING_MS = 0;

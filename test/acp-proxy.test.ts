@@ -420,12 +420,12 @@ describe("agy-multi ACP proxy (account pool default)", () => {
 	);
 
 	test(
-		"default account pool completes a quota-blocked turn on the next account",
+		"default account pool completes a quota-blocked turn on the next account without a pause",
 		async () => {
 			const f = await fixture(["acct-a", "acct-b"], {
 				env: { FAKE_AGY_MODE: "quota", FAKE_AGY_FAIL_SLUG: "acct-a" },
 			});
-			const client = f.proxy(["--switch-delay", "0"]);
+			const client = f.proxy([]);
 			try {
 				await client.send<Reply>("initialize", { protocolVersion: 1, clientCapabilities: {} });
 				const created = await client.send<Reply>("session/new", { cwd: f.root, mcpServers: [] });
@@ -437,6 +437,7 @@ describe("agy-multi ACP proxy (account pool default)", () => {
 
 				expect(prompted.error).toBeUndefined();
 				expect(prompted.result?.stopReason).toBe("end_turn");
+				expect(client.stderrLines.some(line => line.includes("before moving this turn"))).toBe(false);
 
 				const invocations = await f.invocations();
 				expect(promptHomes(invocations)).toEqual([homeOf(f.root, "acct-a"), homeOf(f.root, "acct-b")]);
@@ -467,7 +468,7 @@ describe("agy-multi ACP proxy (account pool default)", () => {
 	);
 
 	test(
-		"default account pool paces the handoff to the next account",
+		"the account pool paces the handoff when --switch-delay is set",
 		async () => {
 			const f = await fixture(["acct-a", "acct-b"], {
 				env: { FAKE_AGY_MODE: "quota", FAKE_AGY_FAIL_SLUG: "acct-a" },

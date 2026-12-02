@@ -187,9 +187,8 @@ Still true, and still worth keeping:
 > are unsupported, and Terms §6 makes third-party access a breach. Running
 > `agy-multi` is at your own account risk.
 
-`--switch-delay <seconds>` (default 10 in pool mode, `0` disables) pauses before a
-turn is handed to another account. It is **pacing**, so a fresh account is not hit
-the instant the previous one returns 429. It is not a detection countermeasure:
+`--switch-delay <seconds>` defaults to `0`. Set a positive value to pause before
+handing a turn to another account, including after a 429. It is not a detection countermeasure:
 the switch's timing is not what identifies a harness, and this does not make
 rotation permitted or invisible.
 
@@ -545,8 +544,11 @@ What the proxy does:
 - `initialize` selects a healthy control profile — not banned, auth-required, or
   disabled; unblocked, `main`, and recently successful accounts first — without
   probing `/usage`, and retries the next candidate if the handshake fails.
-- `session/new` picks the highest-ranked profile from the cached `/usage` and
-  model snapshots and pins the session to it.
+- `session/new` ranks accounts from cached quota. When the client includes a
+  model entry in `configOptions`, the proxy checks model support before opening
+  the session and prioritizes remaining quota among eligible accounts.
+- If the client selects a model after `session/new`, the proxy can reroute the
+  new session before its first prompt without applying the account-switch delay.
 - `session/prompt` runs on the pinned profile. If that profile is blocked,
   banned, auth-required, or under the 10% reserve, the proxy re-ranks from the
   cached snapshots and hands the conversation to the next profile: it prefers

@@ -37,7 +37,7 @@ catalogs to [`ModelCatalog`](../model-catalog.ts), parallel probing to
   trajectory recovery.
 - **One turn, no retry after output.** Failover is limited to `session_lost`,
   `model_unsupported`, `quota`, `banned`, and `auth` before any output is forwarded,
-  with `--switch-delay` defaulting to 10 s.
+  with `--switch-delay` defaulting to 0 s.
 - **Resume before replay.** Cross-profile handoff tries `session/resume` on the shared
   conversation store first and falls back to `session/new` + verbatim transcript replay.
 - **Transparent `session/fork` fallback.** `initialize` augments `agentCapabilities` to

@@ -36,6 +36,7 @@ export interface RankOptions {
 	modelId?: string;
 	now: number;
 	reservePct: number;
+	preferQuota?: boolean;
 	/** Window within which remaining weekly quota is urgent to drain before reset. Default: 48h. */
 	expiringThresholdMs?: number;
 	/** Optional per-profile model capability snapshots. */
@@ -156,6 +157,8 @@ export function rankProfiles(
 		// 1. Measured profiles strictly preferred over unmeasured.
 		if (a.measured !== b.measured) return a.measured ? -1 : 1;
 
+		if (opts.preferQuota && a.minRemaining !== b.minRemaining) return b.minRemaining - a.minRemaining;
+
 		// 2. Weekly Expiring Soon (Anti-Mubazir): drain quota about to expire before it resets.
 		if (a.isWeeklyExpiringSoon !== b.isWeeklyExpiringSoon) {
 			return a.isWeeklyExpiringSoon ? -1 : 1;
@@ -190,6 +193,7 @@ export function rankProfiles(
 
 export interface PoolRankOptions {
 	modelId?: string;
+	preferQuota?: boolean;
 	exclude?: string[];
 	onlyProfile?: string;
 	allowBlocked?: boolean;
@@ -373,6 +377,7 @@ export class AccountPool {
 
 		const slugs = rankProfiles(candidates, usage, this.state, {
 			modelId: options.modelId,
+			preferQuota: options.preferQuota,
 			now,
 			reservePct: this.reservePct,
 			reserved,

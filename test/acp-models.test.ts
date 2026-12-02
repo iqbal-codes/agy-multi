@@ -80,7 +80,7 @@ function modelConfig(modelId) {
     selector.options = [{ group: "models", name: "Models", options: selector.options }];
     return [selector];
   }
-  if (!probeLog) return isPro ? PRO_CONFIG : BASIC_CONFIG;
+  if (!probeLog) return [selector];
   const levels = modelId === "gemini-4-hydrogen" ? ["medium", "high"] : ["low", "high"];
   return [selector, {
     id: "thinking", name: "Thinking", category: "thought_level", type: "select",
@@ -519,6 +519,87 @@ describe("ACP proxy model capability routing", () => {
 			}
 		},
 		30_000,
+	);
+
+	test(
+		"initial model routing picks the most quota among accounts that support the model",
+		async () => {
+			const { root, projectRoot, fake, promptLog } = await setupTieredEnv();
+			const now = Date.now();
+			const modelId = "gemini-4-hydrogen";
+			const proModels = ["gemini-4-hydrogen-high", "gemini-4-argon-high", "gemini-3.8-flash-high"];
+			for (const [slug, models] of [
+				["acct-basic", ["gemini-3.8-flash-high"]],
+				["acct-pro", proModels],
+				["acct-pro-more-quota", proModels],
+			] as const) {
+				const dir = join(root, "profiles", slug);
+				await mkdir(dir, { recursive: true });
+				await writeFile(join(dir, "profile.json"), JSON.stringify({ slug, createdAt: new Date(now).toISOString() }));
+				await writeFile(join(dir, "models.json"), JSON.stringify({
+					profile: slug,
+					fetchedAt: now,
+					models: models.map(modelId => ({ modelId })),
+				}));
+			}
+
+			for (const [slug, remainingPct, resetDays] of [
+				["acct-pro", 60, 1],
+				["acct-pro-more-quota", 85, 5],
+			] as const) {
+				await writeFile(join(root, "profiles", slug, "usage.json"), JSON.stringify({
+					profile: slug,
+					fetchedAt: now,
+					raw: "",
+					windows: [{
+						family: "gemini",
+						window: "weekly",
+						remainingPct,
+						resetsAt: new Date(now + resetDays * 86400_000).toISOString(),
+					}],
+				}));
+			}
+
+			const { proxy, send } = spawnProxy(projectRoot, root, fake, promptLog, undefined, false, ["--switch-delay", "60"]);
+			const selectedProfile = async (sessionId: string) => {
+				const ledger = JSON.parse(await readFile(join(root, "acp-sessions.json"), "utf8"));
+				return ledger.sessions[sessionId]?.profile;
+			};
+			try {
+				await send("initialize", { protocolVersion: 1, clientCapabilities: {} });
+				const config = { configId: "model", type: "id", value: modelId };
+				const early = await send<{
+					result: { sessionId: string; configOptions: Array<{ id: string; currentValue: string }> };
+				}>("session/new", { cwd: root, mcpServers: [], configOptions: [config] });
+				expect(await selectedProfile(early.result.sessionId)).toBe("acct-pro-more-quota");
+				expect(early.result.configOptions.find(option => option.id === "model")?.currentValue).toBe(modelId);
+
+				const late = await send<{ result: { sessionId: string } }>("session/new", { cwd: root, mcpServers: [] });
+				expect(await selectedProfile(late.result.sessionId)).toBe("acct-pro");
+
+				const prompt = (sessionId: string) => send<{ result?: { stopReason: string } }>("session/prompt", {
+					sessionId,
+					prompt: [{ type: "text", text: "Hello hydrogen" }],
+				});
+				expect((await prompt(early.result.sessionId)).result?.stopReason).toBe("end_turn");
+				const selection = send<{ error?: unknown }>("session/set_config_option", {
+					sessionId: late.result.sessionId,
+					...config,
+				});
+				const [selected, prompted] = await Promise.all([selection, prompt(late.result.sessionId)]);
+				expect(selected.error).toBeUndefined();
+				expect(prompted.result?.stopReason).toBe("end_turn");
+				expect(await selectedProfile(late.result.sessionId)).toBe("acct-pro-more-quota");
+				expect((await readFile(promptLog, "utf8")).trim().split("\n")).toEqual([
+					`acct-pro:${modelId}`,
+					`acct-pro:${modelId}`,
+				]);
+			} finally {
+				proxy.kill();
+				await proxy.exited.catch(() => {});
+				await rm(root, { recursive: true, force: true });
+			}
+		},
 	);
 
 	test(
